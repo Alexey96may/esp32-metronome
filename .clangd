@@ -1,0 +1,30 @@
+CompileFlags:
+  CompilationDatabase: build
+  Add:
+    - -DESP_PLATFORM
+    - -D__ets__
+    - -DCONFIG_IDF_TARGET_ESP32=1
+  Remove:
+    - -mlongcalls
+    - -mtext-section-literals
+    - -fno-shrink-wrap
+    - -fstrict-volatile-bitfields
+    - -fno-tree-switch-conversion
+    - -fipa-pta
+    - -mfix-esp32-psram-cache-issue
+    - -mfix-esp32-psram-cache-strategy=*
+    - -mdisable-hardware-loops
+    - -fno-printf-return-value
+    - -mpure-code
+    - -fno-jump-tables
+
+Diagnostics:
+  UnusedIncludes: None
+  ClangTidy:
+    Add:
+      - bugprone-*
+      - performance-*
+    Remove:
+      - bugprone-easily-swappable-parameters
+      - modernize-*
+

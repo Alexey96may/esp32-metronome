@@ -13,45 +13,73 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+/* Log tag used across ESP_LOG* macros for filtering serial output. */
 static const char *TAG = "METRONOME";
 
-// Железо (DOIT ESP32 DevKit V1)
-#define PIN_BUZZER_PWM GPIO_NUM_25     // База 2N3904 через 1 кОм
-#define PIN_LED_BEAT GPIO_NUM_2        // Обычная доля
-#define PIN_LED_ACCENT GPIO_NUM_26     // Сильная доля (1-я в такте)
-#define PIN_BTN_START_STOP GPIO_NUM_27 // Кнопка Start/Stop (на GND)
-#define PIN_BTN_MODE GPIO_NUM_14       // Кнопка смены размера такта (на GND)
-#define ADC_POT_CHANNEL ADC_CHANNEL_6  // GPIO 34 = ADC1_CH6
+/*
+ * Hardware pinout for the DOIT ESP32 DevKit V1 (30-pin).
+ * Keep analog input on ADC1 so Wi-Fi/RF subsystems do not conflict with
+ * readings.
+ */
+#define PIN_BUZZER_PWM                                                         \
+  GPIO_NUM_25 /* LEDC PWM output -> 1 kOhm -> 2N3904 base */
+#define PIN_LED_BEAT                                                           \
+  GPIO_NUM_2 /* Normal beat LED (active high via series resistor) */
+#define PIN_LED_ACCENT                                                         \
+  GPIO_NUM_26 /* Downbeat / accent LED (beat 1 of each bar) */
+#define PIN_BTN_START_STOP                                                     \
+  GPIO_NUM_27 /* Tactile button to GND (internal pull-up enabled) */
+#define PIN_BTN_MODE                                                           \
+  GPIO_NUM_14 /* Meter toggle button to GND (4/4 -> 3/4 -> 2/4) */
+#define ADC_POT_CHANNEL                                                        \
+  ADC_CHANNEL_6 /* GPIO 34 = ADC1_CH6 (input-only, no internal pull) */
 
-// Диапазон темпа и клика
-#define BPM_MIN 40
-#define BPM_MAX 240
-#define CLICK_MS 12
-#define DEBOUNCE_US 180000 // 180 мс
+/* Tempo bounds, click pulse duration, and software debounce window. */
+#define BPM_MIN 40  /* Lowest supported tempo in beats per minute */
+#define BPM_MAX 240 /* Highest supported tempo in beats per minute */
+#define CLICK_MS 12 /* Short pulse width for a crisp click without drone */
+#define DEBOUNCE_US 180000 /* Ignore repeated button edges within 180 ms */
 
+/* Event kinds pushed into the unified FreeRTOS event queue. */
 typedef enum {
-  EVT_BEAT = 0,
-  EVT_BTN_START_STOP,
-  EVT_BTN_MODE,
+  EVT_BEAT = 0,       /* Periodic metronome tick from esp_timer */
+  EVT_BTN_START_STOP, /* Toggle playback on/off */
+  EVT_BTN_MODE,       /* Cycle time signature (4/4, 3/4, 2/4) */
 } evt_type_t;
 
+/* Queue payload carrying event type and hardware microsecond timestamp. */
 typedef struct {
   evt_type_t type;
   int64_t time_us;
 } app_event_t;
 
-static QueueHandle_t s_evt_queue = NULL;
-static esp_timer_handle_t s_beat_timer = NULL;
-static esp_timer_handle_t s_click_off_timer = NULL;
+static QueueHandle_t s_evt_queue =
+    NULL; /* Thread-safe ISR-to-task event buffer */
+static esp_timer_handle_t s_beat_timer =
+    NULL; /* Periodic timer driving BPM intervals */
+static esp_timer_handle_t s_click_off_timer =
+    NULL; /* One-shot timer turning off PWM & LEDs */
 
-static adc_oneshot_unit_handle_t s_adc_handle = NULL;
+static adc_oneshot_unit_handle_t s_adc_handle =
+    NULL; /* ADC1 oneshot driver handle */
 
+/*
+ * Shared metronome state accessed across ISRs, timer callbacks, and tasks.
+ * Marked volatile to prevent register caching; consider queue-owned state as
+ * the app grows.
+ */
 static volatile bool s_running = true;
 static volatile int s_bpm = 120;
 static volatile int s_beats_per_bar =
-    4; // 4/4 по умолчанию, по кнопке 3/4 или 2/4
-static volatile int s_beat_idx = 0;
+    4; /* Default 4/4; cycles through 3/4 and 2/4 */
+static volatile int s_beat_idx =
+    0; /* Zero-based beat index within current bar */
 
+/*
+ * GPIO interrupt service routine (ISR) for physical buttons.
+ * Runs in IRAM; no logging, no blocking, and no debounce math here—only enqueue
+ * + yield.
+ */
 static void IRAM_ATTR btn_isr_handler(void *arg) {
   uint32_t gpio_num = (uint32_t)(uintptr_t)arg;
   app_event_t evt = {
@@ -62,10 +90,15 @@ static void IRAM_ATTR btn_isr_handler(void *arg) {
   BaseType_t hp_task_woken = pdFALSE;
   xQueueSendFromISR(s_evt_queue, &evt, &hp_task_woken);
   if (hp_task_woken == pdTRUE) {
-    portYIELD_FROM_ISR();
+    portYIELD_FROM_ISR(); /* Request immediate context switch if a higher-prio
+                             task woke */
   }
 }
 
+/*
+ * One-shot timer callback that silences the buzzer and extinguishes beat/accent
+ * LEDs. Executed in the esp_timer service context after CLICK_MS elapses.
+ */
 static void click_off_cb(void *arg) {
   (void)arg;
   ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
@@ -74,6 +107,11 @@ static void click_off_cb(void *arg) {
   gpio_set_level(PIN_LED_ACCENT, 0);
 }
 
+/*
+ * Periodic timer callback that emits a beat event into s_evt_queue.
+ * Keeping audio/LED/logging work out of this callback prevents jitter and stack
+ * pressure.
+ */
 static void beat_timer_cb(void *arg) {
   (void)arg;
   if (!s_running) {
@@ -90,6 +128,11 @@ static void beat_timer_cb(void *arg) {
   }
 }
 
+/*
+ * Clamps BPM to [BPM_MIN, BPM_MAX], computes the microsecond period, and
+ * restarts the periodic beat timer if playback is active. Note: restarting
+ * resets beat phase.
+ */
 static void apply_bpm_timer(int bpm) {
   if (bpm < BPM_MIN)
     bpm = BPM_MIN;
@@ -103,19 +146,30 @@ static void apply_bpm_timer(int bpm) {
   }
 }
 
+/*
+ * Starts a short PWM click and lights the indicators.
+ * Accent beats use a higher pitch (1760 Hz) and also illuminate PIN_LED_ACCENT.
+ */
 static void trigger_click(bool accent) {
   uint32_t freq_hz = accent ? 1760 : 880;
   ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, freq_hz);
-  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 128);
+  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0,
+                128); /* ~50% duty at 8-bit depth */
   ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 
   gpio_set_level(PIN_LED_BEAT, 1);
   gpio_set_level(PIN_LED_ACCENT, accent ? 1 : 0);
 
+  /* Restart off-timer so rapid tempo changes never leave the buzzer latched on.
+   */
   esp_timer_stop(s_click_off_timer);
   ESP_ERROR_CHECK(esp_timer_start_once(s_click_off_timer, CLICK_MS * 1000ULL));
 }
 
+/*
+ * Primary consumer task for beats and debounced button commands.
+ * Blocks on xQueueReceive so it consumes zero CPU cycles while idle.
+ */
 static void metronome_task(void *arg) {
   (void)arg;
   app_event_t evt;
@@ -139,13 +193,14 @@ static void metronome_task(void *arg) {
       break;
     }
     case EVT_BTN_START_STOP: {
+      /* Reject mechanical contact bounce using ISR-captured timestamps. */
       if (evt.time_us - last_start_stop_us < DEBOUNCE_US)
         break;
       last_start_stop_us = evt.time_us;
 
       s_running = !s_running;
       if (s_running) {
-        s_beat_idx = 0;
+        s_beat_idx = 0; /* Align resume with a fresh downbeat */
         apply_bpm_timer(s_bpm);
         ESP_LOGI(TAG, "START (BPM=%d, %d/4)", s_bpm, s_beats_per_bar);
       } else {
@@ -160,6 +215,7 @@ static void metronome_task(void *arg) {
         break;
       last_mode_us = evt.time_us;
 
+      /* Cycle meter through common simple signatures and reset bar phase. */
       if (s_beats_per_bar == 4)
         s_beats_per_bar = 3;
       else if (s_beats_per_bar == 3)
@@ -174,6 +230,10 @@ static void metronome_task(void *arg) {
   }
 }
 
+/*
+ * Background polling task for the tempo potentiometer on ADC1.
+ * Averages 8 samples and applies a 2 BPM hysteresis band to reduce ADC jitter.
+ */
 static void pot_task(void *arg) {
   (void)arg;
   int last_bpm = -1;
@@ -201,6 +261,11 @@ static void pot_task(void *arg) {
   }
 }
 
+/*
+ * Configures LED output GPIOs, falling-edge button interrupts with internal
+ * pull-ups, and the LEDC PWM timer/channel used to drive the transistor buzzer
+ * stage.
+ */
 static void init_gpio_and_ledc(void) {
   gpio_config_t out_conf = {
       .pin_bit_mask = (1ULL << PIN_LED_BEAT) | (1ULL << PIN_LED_ACCENT),
@@ -218,7 +283,8 @@ static void init_gpio_and_ledc(void) {
       .mode = GPIO_MODE_INPUT,
       .pull_up_en = GPIO_PULLUP_ENABLE,
       .pull_down_en = GPIO_PULLDOWN_DISABLE,
-      .intr_type = GPIO_INTR_NEGEDGE,
+      .intr_type =
+          GPIO_INTR_NEGEDGE, /* Trigger on press when button shorts to GND */
   };
   ESP_ERROR_CHECK(gpio_config(&btn_conf));
 
@@ -228,6 +294,7 @@ static void init_gpio_and_ledc(void) {
   ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_MODE, btn_isr_handler,
                                        (void *)(uintptr_t)PIN_BTN_MODE));
 
+  /* Configure LEDC timer 0 for audible square-wave clicks. */
   ledc_timer_config_t ledc_timer = {
       .speed_mode = LEDC_LOW_SPEED_MODE,
       .duty_resolution = LEDC_TIMER_8_BIT,
@@ -237,6 +304,7 @@ static void init_gpio_and_ledc(void) {
   };
   ESP_ERROR_CHECK(ledc_timer_config(&ledc_timer));
 
+  /* Attach channel 0 to the buzzer driver pin, starting silent (duty = 0). */
   ledc_channel_config_t ledc_ch = {
       .gpio_num = PIN_BUZZER_PWM,
       .speed_mode = LEDC_LOW_SPEED_MODE,
@@ -249,6 +317,10 @@ static void init_gpio_and_ledc(void) {
   ESP_ERROR_CHECK(ledc_channel_config(&ledc_ch));
 }
 
+/*
+ * Initializes ADC1 in oneshot mode with 12 dB attenuation for full-scale 3.3 V
+ * potentiometer travel on GPIO 34.
+ */
 static void init_adc(void) {
   adc_oneshot_unit_init_cfg_t unit_cfg = {
       .unit_id = ADC_UNIT_1,
@@ -263,6 +335,11 @@ static void init_adc(void) {
       adc_oneshot_config_channel(s_adc_handle, ADC_POT_CHANNEL, &chan_cfg));
 }
 
+/*
+ * ESP-IDF application entry point: creates the event queue, initializes
+ * hardware peripherals and timers, spawns FreeRTOS tasks, and starts the
+ * initial beat timer.
+ */
 void app_main(void) {
   s_evt_queue = xQueueCreate(16, sizeof(app_event_t));
   configASSERT(s_evt_queue != NULL);
@@ -282,6 +359,8 @@ void app_main(void) {
   };
   ESP_ERROR_CHECK(esp_timer_create(&off_args, &s_click_off_timer));
 
+  /* Higher priority for metronome_task keeps beat/button responsiveness crisp.
+   */
   xTaskCreate(metronome_task, "metronome_task", 4096, NULL, 10, NULL);
   xTaskCreate(pot_task, "pot_task", 3072, NULL, 4, NULL);
 
