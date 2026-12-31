@@ -325,7 +325,7 @@ static void init_adc(void) {
   adc_oneshot_unit_init_cfg_t unit_cfg = {
       .unit_id = ADC_UNIT_1,
   };
-  ESP_ERROR_CHECK(adc_oneshot_unit_init(&unit_cfg, &s_adc_handle));
+  ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &s_adc_handle));
 
   adc_oneshot_chan_cfg_t chan_cfg = {
       .bitwidth = ADC_BITWIDTH_DEFAULT,
